@@ -1062,7 +1062,7 @@
       state.tools = project.tools.map(tool => ({
         id: String(tool.id),
         name: String(tool.name || "Tool"),
-        points: Array.isArray(tool.points) ? tool.points : [],
+        points: Array.isArray(tool.pocketPoints) ? tool.pocketPoints : (Array.isArray(tool.points) ? tool.points : []),
         pocketPoints: Array.isArray(tool.pocketPoints) ? tool.pocketPoints : (Array.isArray(tool.points) ? tool.points : []),
         cutControls: Array.isArray(tool.cutControls) ? tool.cutControls : null,
         width: Number(tool.width) || 0,
@@ -2417,13 +2417,26 @@
       const sigmaPx = Math.max(.8,Math.min(1,sigmaMm || .9))*PROC_PX_PER_MM;
       const samples = resampleClosed(points,spacingPx);
       const smooth = gaussianSmooth(samples,sigmaPx,spacingPx);
-      return samples.map((point,i) => {
+      const cap = .3*PROC_PX_PER_MM;
+      const contour = samples.map((point,i) => {
         const target = smooth[i];
-        // Use a strict fidelity budget within the allowed 0.3 mm so narrow
-        // tool outlines retain their measured nominal area.
-        const d = Math.min(1,.035*PROC_PX_PER_MM/(dist(point,target) || 1));
+        const d = Math.min(1,cap/(dist(point,target) || 1));
         return {x:point.x+d*(target.x-point.x),y:point.y+d*(target.y-point.y)};
       });
+      // Resampling can miss the raw tip between two samples. Give back any
+      // excess inward movement at the horizontal and vertical extrema.
+      for (const axis of ["x","y"]) for (const sign of [-1,1]) {
+        const limit = points.reduce((best,p)=>Math.max(best,sign*p[axis]),-Infinity)-cap;
+        if (contour.some(p=>sign*p[axis]>=limit)) continue;
+        const index = samples.slice(0,-1).reduce((best,p,i)=>sign*p[axis]>sign*samples[best][axis] ? i : best,0);
+        const point = samples[index], target = contour[index];
+        const fraction = Math.min(1,(limit-sign*target[axis])/(sign*(point[axis]-target[axis]) || Infinity));
+        if (fraction > 0) contour[index] = {
+          x:target.x+fraction*(point.x-target.x),y:target.y+fraction*(point.y-target.y)
+        };
+      }
+      contour[contour.length-1] = {...contour[0]};
+      return contour;
     }
 
     function makeRoundPocket(nominalMm, clearance) {
@@ -2450,7 +2463,15 @@
       if (cache?.base===base && cache.key===key) return cache;
       let curve;
       if (anchors.length) {
-        curve = fitCutCurve(shellGeometry.opening(base,anchors,radius),3.25,.76);
+        const capture = tool.capture;
+        let exact = null;
+        if (tool.captureOrigin && capture?.points?.length >= 3) {
+          const scale = capture.measuredLength ? capture.measuredLength / capture.shape.length : 1;
+          const nominal = capture.points.map(p=>({x:p.x*scale,y:p.y*scale}));
+          const offset = shellGeometry.roundOpening(nominal,capture.clearance);
+          exact = offset.map(p=>({x:p.x-tool.captureOrigin.x,y:p.y-tool.captureOrigin.y}));
+        }
+        curve = {points:shellGeometry.opening(base,anchors,radius,exact),controls:null,spans:null};
       } else if (tool.cutControls?.length >= 4) {
         curve = {...createCutCurve(tool.cutControls,.012),points:base};
       } else {
@@ -2463,7 +2484,6 @@
       if (!tool.pocketPoints) tool.pocketPoints = tool.points;
       const cache = cutForPulls(tool,tool.defaultPulls || [],tool._defaultContour);
       tool._defaultContour = cache;
-      tool.points = cache.curve.points;
       return cache.curve;
     }
 
@@ -3012,7 +3032,7 @@
 
     function rotatedCollisionPolygons(item, rot) {
       const tool = getTool(item.toolId);
-      return [nestingPolygon(combinedLocalPoints(item)).map(p=>rotateLocalPoint(p,tool,rot*Math.PI/180))];
+      return [combinedLocalPoints(item).map(p=>rotateLocalPoint(p,tool,rot*Math.PI/180))];
     }
 
     function shiftedPoints(points, dx, dy) {
@@ -3086,7 +3106,8 @@
       if (!bboxOverlap(ab, bb)) return false;
       for (let i = 0; i < a.length - 1; i++) {
         for (let j = 0; j < b.length - 1; j++) {
-          if (segmentsIntersect(a[i], a[i + 1], b[j], b[j + 1])) return true;
+          if (segmentBoxesNear(a[i], a[i + 1], b[j], b[j + 1], 0) &&
+              segmentsIntersect(a[i], a[i + 1], b[j], b[j + 1])) return true;
         }
       }
       return pointInPolygon(a[0], b) || pointInPolygon(b[0], a);
@@ -3107,12 +3128,20 @@
       );
     }
 
+    function segmentBoxesNear(a, b, c, d, gap) {
+      return Math.min(a.x,b.x) <= Math.max(c.x,d.x)+gap &&
+        Math.min(c.x,d.x) <= Math.max(a.x,b.x)+gap &&
+        Math.min(a.y,b.y) <= Math.max(c.y,d.y)+gap &&
+        Math.min(c.y,d.y) <= Math.max(a.y,b.y)+gap;
+    }
+
     function polygonsTooClose(a, b, spacingMm) {
       if (polygonsOverlap(a, b)) return true;
       if (spacingMm <= 0) return false;
       for (let i = 0; i < a.length - 1; i++) {
         for (let j = 0; j < b.length - 1; j++) {
-          if (segmentDistance(a[i], a[i + 1], b[j], b[j + 1]) < spacingMm) return true;
+          if (segmentBoxesNear(a[i], a[i + 1], b[j], b[j + 1], spacingMm) &&
+              segmentDistance(a[i], a[i + 1], b[j], b[j + 1]) < spacingMm) return true;
         }
       }
       return false;
@@ -3321,9 +3350,15 @@
       };
     }
 
+    function boxesWithinSpacing(a, b, gap) {
+      return bboxOverlap(a,b) || bboxDistance(a,b) < gap - .01;
+    }
+
     function placementFits(test, placed, gap, dw, dh, ignoreIndex = -1) {
       if (test.bbox.x0 < gap - 0.01 || test.bbox.y0 < gap - 0.01 || test.bbox.x1 > dw - gap + 0.01 || test.bbox.y1 > dh - gap + 0.01) return false;
-      return !placed.some((p, index) => index !== ignoreIndex && bboxOverlap(expandBbox(test.bbox, gap), p.bbox) && polygonSetsTooClose(test.polygons, p.polygons, gap));
+      return !placed.some((p, index) => index !== ignoreIndex &&
+        boxesWithinSpacing(test.bbox,p.bbox,gap) &&
+        polygonSetsTooClose(test.polygons,p.polygons,gap - 0.01));
     }
 
     function compactPlacements(placed, gap, dw, dh, shouldStop = () => false) {
@@ -3371,8 +3406,7 @@
       const dw = Number(el.drawerW.value);
       const dh = Number(el.drawerH.value);
       const requestedGap = Math.max(0, Number(el.arrangeSpacingInput.value) || 0);
-      // Packing uses simplified footprints. Keep a small margin for exact export contours.
-      const gap = requestedGap + 0.4;
+      const gap = requestedGap;
       const tidy = el.rotationMode.value !== "dense";
       const modeName = tidy ? "Tidy" : "Dense";
       const maxSeconds = Math.min(60, Math.max(1, Number(el.arrangeTimeInput.value) || 8));
@@ -3416,6 +3450,132 @@
         const used = layoutBounds(placed);
         const waste = (used.width * used.height) - placed.reduce((sum, p) => sum + p.entry.area, 0);
         return used.height * 100000 + used.width * 800 + waste;
+      }
+
+      function arrangeForTiles(orders) {
+        const {maxW,maxH} = bedLimits();
+        if (Math.min(maxW,maxH) <= 30 || dw <= maxW && dh <= maxH) return null;
+
+        // Leave room for the seam wall and the socket's inward projection.
+        const settings = printSettings();
+        const seamGap = tileSeamGap(settings) + 0.01;
+        const edgeGap = settings.wall + .05;
+        const keySideGap = Math.max(edgeGap,gap-seamGap) + .01;
+        function bands(length, limit) {
+          if (length <= limit) return [[0,length]];
+          const count = Math.ceil(length / limit);
+          const layouts = [];
+          const add = widths => {
+            if (widths.some(width => width < 30 || width > limit + 1e-8)) return;
+            layouts.push([0,...widths.map((_,i) => widths.slice(0,i+1).reduce((a,b)=>a+b,0))]);
+          };
+          add(Array(count).fill(length / count));
+          for (const width of new Set([limit, (limit + length / count) / 2, (length-30)/(count-1)])) {
+            for (let first=0; first<count; first++) {
+              add(Array.from({length:count},(_,i) => i === first ? width : (length-width)/(count-1)));
+              add(Array.from({length:count},(_,i) => i === first ? length-width*(count-1) : width));
+            }
+          }
+          if (count===2) {
+            for (let width=length-limit+10; width<limit; width+=10) add([width,length-width]);
+          }
+          if (count===3) {
+            for (let middle=45; middle<length-limit-30; middle+=15) {
+              const remainder = length-limit-middle;
+              add([limit,middle,remainder]);
+              add([remainder,middle,limit]);
+              add([limit,remainder,middle]);
+              add([middle,remainder,limit]);
+            }
+          }
+          return layouts.reverse();
+        }
+        const options = new Map(arrangeEntries.map(entry => [entry, nestRotations().map(rot => {
+          const fp = rotatedFootprint(entry.item,rot);
+          const polygons = rotatedCollisionPolygons(entry.item,rot);
+          const reduced = simplifyClosedLoop(polygons[0],.4);
+          reduced.push(reduced[0]);
+          return {rot,fp,polygons,reduced};
+        })]));
+        const quickLocked = lockedPlacements.map(p=>{
+          const poly = simplifyClosedLoop(p.polygons[0],.4);
+          poly.push(poly[0]);
+          return {...p,poly};
+        });
+        const xLayouts = bands(dw,maxW);
+        const yLayouts = bands(dh,maxH);
+        for (const xs of xLayouts) {
+          for (const ys of yLayouts) {
+            if (shouldStop()) return null;
+            const tiles = [];
+            for (let y=1; y<ys.length; y++) {
+              for (let x=1; x<xs.length; x++) {
+                tiles.push({
+                  x0:xs[x-1]+(x===1 ? edgeGap : seamGap),
+                  x1:xs[x]-(x===xs.length-1 ? edgeGap : keySideGap),
+                  y0:ys[y-1]+(y===1 ? edgeGap : seamGap),
+                  y1:ys[y]-(y===ys.length-1 ? edgeGap : keySideGap)
+                });
+              }
+            }
+            const contains = (tile,box) => box.x0>=tile.x0 && box.y0>=tile.y0 &&
+              box.x1<=tile.x1 && box.y1<=tile.y1;
+            if (lockedPlacements.some(p=>!tiles.some(tile=>contains(tile,p.bbox)))) continue;
+            const choices = new Map(arrangeEntries.map(entry=>[entry,tiles.flatMap(tile=>
+              options.get(entry).filter(({fp})=>fp.width<=tile.x1-tile.x0 && fp.height<=tile.y1-tile.y0)
+                .map(option=>({tile,option}))) ]));
+            if (arrangeEntries.some(entry=>!choices.get(entry).length)) continue;
+            for (const order of orders) {
+              const ordered = [...order].sort((a,b)=>choices.get(a).length-choices.get(b).length);
+              const placed = [...quickLocked];
+              let attempts = 0;
+              function pack(index) {
+                if (index === ordered.length) return true;
+                if (attempts++ >= 100 || shouldStop()) return false;
+                const entry = ordered[index];
+                for (const {tile,option} of choices.get(entry)) {
+                  const {width,height} = option.fp;
+                  const neighbors = placed.filter(p=>contains(tile,p.bbox));
+                  const positions = (axis,extent) => {
+                    const lo = tile[axis+"0"], hi = tile[axis+"1"]-extent;
+                    const values = [lo,hi];
+                    for (const p of neighbors) {
+                      const start=p.bbox[axis+"0"], end=p.bbox[axis+"1"];
+                      values.push(start,end+gap,start-extent-gap,end-extent);
+                      for (const shift of [15,30,45]) values.push(end+gap-shift,start-extent-gap+shift);
+                    }
+                    return [...new Set(values)].filter(v=>v>=lo && v<=hi);
+                  };
+                  const xs=positions("x",width),ys=positions("y",height);
+                  for (const y of ys) for (const x of xs) {
+                    const box = {x0:x,y0:y,x1:x+width,y1:y+height};
+                    const close = neighbors.filter(p=>boxesWithinSpacing(box,p.bbox,gap));
+                    const poly = shiftedPoints(option.reduced,x-option.fp.x0,y-option.fp.y0);
+                    if (close.some(p=>polygonsTooClose(poly,p.poly,gap+.2))) continue;
+                    placed.push({entry,option,x,y,bbox:box,poly});
+                    if (pack(index+1)) return true;
+                    placed.pop();
+                  }
+                }
+                return false;
+              }
+              if (pack(0)) {
+                const completed = placed.map(p=>p.option ? makePlacement(p.entry,p.option,p.x,p.y) : p);
+                const clear = completed.every((p,i)=>completed.slice(i+1).every(q=>
+                  !boxesWithinSpacing(p.bbox,q.bbox,gap) ||
+                  !polygonSetsTooClose(p.polygons,q.polygons,gap-.01)));
+                if (!clear) continue;
+                try {
+                  planTileExport({drawer:{w:dw,h:dh},ents:completed.map(p=>({points:p.polygons[0]}))});
+                  return {placed:completed,overflow:0,score:scorePlacementSet(completed),source:"tile corridors"};
+                } catch {
+                  // Try the next grid if the derived key outlines do not fit.
+                }
+              }
+            }
+          }
+        }
+        return null;
       }
 
       function safeShelfArrange(arranged) {
@@ -3677,14 +3837,15 @@
         updateBusy("Arranging contours...", `Finding a ${modeName.toLowerCase()} starting layout.`, 4);
         await nextFrame();
         const baselineOrder = [...arrangeEntries].sort((a, b) => b.height - a.height || b.area - a.area);
-        let result = fastBboxArrange(baselineOrder) || safeShelfArrange(baselineOrder) || partialFastArrange(baselineOrder);
+        let result = arrangeForTiles(orders) || fastBboxArrange(baselineOrder) ||
+          safeShelfArrange(baselineOrder) || partialFastArrange(baselineOrder);
         if (result) {
           applyPlacements(result);
           drawLayout();
         }
         let passesWithoutGain = 0;
         for (let orderIndex = 0; orderIndex < orders.length; orderIndex++) {
-          if (shouldStop() || (tidy && result?.overflow === 0)) break;
+          if (shouldStop() || result?.source === "tile corridors" || (tidy && result?.overflow === 0)) break;
           const lastScore = result?.score ?? Infinity;
           const attempt = await arrangeOrder(orders[orderIndex], orderIndex, orders.length);
           if (attempt && attempt.score < lastScore) {
@@ -3907,9 +4068,13 @@
           ctx.lineWidth = (selected ? 2.6 : 1.5) / state.scale;
         }
         const path = new Path2D();
-        const {spans} = itemCutCurve(item);
-        path.moveTo(spans[0][0].x,spans[0][0].y);
-        for (const [,a,b,c] of spans) path.bezierCurveTo(a.x,a.y,b.x,b.y,c.x,c.y);
+        const {points,spans} = itemCutCurve(item);
+        path.moveTo(points[0].x,points[0].y);
+        if (spans) {
+          for (const [,a,b,c] of spans) path.bezierCurveTo(a.x,a.y,b.x,b.y,c.x,c.y);
+        } else {
+          for (const p of points.slice(1)) path.lineTo(p.x,p.y);
+        }
         path.closePath();
         ctx.fill(path);
         ctx.stroke(path);
@@ -4810,7 +4975,11 @@ function conformMesh(tris) {
       const expected = voids.map(reflect);
       const intersection = shellGeometry.area(shellGeometry.intersect(expected,actual));
       const combined = shellGeometry.area(shellGeometry.union([...expected,...actual]));
-      const iou = combined ? intersection / combined : 1;
+      // An empty tile has no opening area to divide by. Compare its top
+      // frame directly, allowing for the binary STL's float32 rounding.
+      const emptyFrameError = expected.length ? 0 :
+        combined + shellGeometry.area(shellGeometry.minus(materialOnBed,outer));
+      const iou = expected.length ? (combined ? intersection / combined : 1) : Number(emptyFrameError <= .01);
       const pockets = expected.map(loop => {
         const outlineArea = shellGeometry.area([loop]);
         return shellGeometry.area(shellGeometry.intersect([loop],actual)) / outlineArea;
@@ -4859,7 +5028,7 @@ function conformMesh(tris) {
         const layer = ("CUT_" + (idx + 1) + "_" + tool.name).replace(/[^A-Za-z0-9_]/g, "_").slice(0,40);
         const local = itemCutCurve(item);
         const world = p => transformPoint(p,item,tool);
-        const curve = {points:local.points.map(world),controls:local.controls.map(world),spans:local.spans.map(span=>span.map(world))};
+        const curve = {points:local.points.map(world),controls:local.controls?.map(world),spans:local.spans?.map(span=>span.map(world))};
         return {layer,depth:printPocketDepth(item,tool,settings),...curve};
       });
     }
@@ -4878,7 +5047,7 @@ function conformMesh(tris) {
       const drawer = { w: Number(el.drawerW.value), h: Number(el.drawerH.value) };
       const dxfEnts = ents.map(ent => ({
         layer: ent.layer,
-        controls: ent.controls.map(p => ({ x: p.x, y: drawer.h - p.y })),
+        controls: ent.controls?.map(p => ({ x: p.x, y: drawer.h - p.y })),
         points: ent.points.map(p => ({x:p.x,y:drawer.h-p.y}))
       }));
       const dxf = makeDxf(dxfEnts, drawer);
@@ -4896,8 +5065,10 @@ function conformMesh(tris) {
 
     function makeSvg(ents, drawer) {
       const xy = p => p.x.toFixed(8)+" "+p.y.toFixed(8);
-      const pathFor = spans => "M"+xy(spans[0][0]) + spans.map(span=>"C"+span.slice(1).map(xy).join(" ")).join("")+"Z";
-      const body = ents.map(ent => `  <path d="${pathFor(ent.spans)}" fill="none" stroke="#000" stroke-width="0.2"/>`).join("\n");
+      const pathFor = ({points,spans}) => "M"+xy(points[0]) + (spans
+        ? spans.map(span=>"C"+span.slice(1).map(xy).join(" ")).join("")
+        : points.slice(1).map(point=>"L"+xy(point)).join(""))+"Z";
+      const body = ents.map(ent => `  <path d="${pathFor(ent)}" fill="none" stroke="#000" stroke-width="0.2"/>`).join("\n");
       return [
         `<svg xmlns="http://www.w3.org/2000/svg" width="${drawer.w}mm" height="${drawer.h}mm" viewBox="0 0 ${drawer.w} ${drawer.h}">`,
         `  <rect x="0" y="0" width="${drawer.w}" height="${drawer.h}" fill="none" stroke="#000" stroke-width="0.2"/>`,
@@ -5278,6 +5449,8 @@ function conformMesh(tris) {
     }
 
     function keyCenters(lo, hi, blocked) {
+      // A clear short seam needs a single key with at least 15 mm on either side.
+      if (!blocked.length && hi-lo >= 30 && hi-lo <= 44) return [(lo+hi)/2];
       const centers = [];
       subtractSpans([lo + 14, hi - 14], blocked).forEach(([a, b]) => {
         const n = Math.max(1, Math.floor((b - a) / 70));
@@ -5462,7 +5635,8 @@ function conformMesh(tris) {
       const cutPolys = state.items.map(item => {
         const tool = getTool(item.toolId);
         const points = combinedLocalPoints(item).map(p => transformPoint(p, item, tool));
-        return { item, points, bbox: bboxPoints(points) };
+        const segments = points.slice(1).map((p,i)=>({a:points[i],b:p,box:bboxPoints([points[i],p])}));
+        return { item, points, segments, bbox: bboxPoints(points) };
       });
       const issues = [];
       let minGap = Infinity;
@@ -5489,12 +5663,15 @@ function conformMesh(tris) {
             continue;
           }
           if (bb >= minGap) continue;
-          for (let ai = 0; ai < a.length - 1; ai++) {
-            for (let bi = 0; bi < b.length - 1; bi++) {
-              minGap = Math.min(minGap, segmentDistance(a[ai], a[ai + 1], b[bi], b[bi + 1]));
+          minGap = Math.min(minGap, dist(a[0],b[0]));
+          for (const first of cutPolys[i].segments) {
+            for (const second of cutPolys[j].segments) {
+              if (second.box.x0-first.box.x1 >= minGap || first.box.x0-second.box.x1 >= minGap ||
+                  second.box.y0-first.box.y1 >= minGap || first.box.y0-second.box.y1 >= minGap) continue;
+              minGap = Math.min(minGap,segmentDistance(first.a,first.b,second.a,second.b));
               if (minGap < spacing - 0.01) break;
             }
-            if (minGap < spacing - 0.01) break;
+            if (minGap < spacing - 0.01 || minGap <= bb + 1e-9) break;
           }
         }
       }
@@ -5575,7 +5752,7 @@ function conformMesh(tris) {
       const merged = mergeSpans(blocked.map(([a,b])=>[Math.max(0,a),Math.min(length,b)]));
       let previous = 0;
       for (const [a,b] of [...merged,[length,length]]) {
-        if (a>previous) positions.push((a+previous)/2);
+        if (a-previous>0.000002) positions.push(previous+0.000001,(a+previous)/2,a-0.000001);
         previous = Math.max(previous,b);
       }
       for (let x=1;x<length;x++) {
@@ -5601,14 +5778,18 @@ function conformMesh(tris) {
       return cuts;
     }
 
+    function tileSeamGap(settings = printSettings()) {
+      return Math.max(settings.wall,KEY_DEPTH+keyClearanceMm()+2)+.05;
+    }
+
     function planTileExport(data) {
       const settings = printSettings();
       const limits=bedLimits(),clearance=keyClearanceMm();
       if(limits.maxW<=30||limits.maxH<=30)throw Error('Printer bed is too small for the tile keys.');
       const boundsByCut = data.ents.map(ent=>({ent,box:bboxPoints(ent.points)}));
-      const seamGap = Math.max(settings.wall,KEY_DEPTH+clearance+2)+.05;
-      const xCuts = clearTileCuts(data.drawer.w,limits.maxW,boundsByCut.map(({box})=>[box.x0-seamGap,box.x1+seamGap]));
-      const yCuts = clearTileCuts(data.drawer.h,limits.maxH,boundsByCut.map(({box})=>[box.y0-seamGap,box.y1+seamGap]));
+      const seamGap = tileSeamGap(settings);
+      const xCuts = clearTileCuts(data.drawer.w,limits.maxW,boundsByCut.map(({box})=>[box.x0-seamGap,box.x1+settings.wall+.05]));
+      const yCuts = clearTileCuts(data.drawer.h,limits.maxH,boundsByCut.map(({box})=>[box.y0-seamGap,box.y1+settings.wall+.05]));
       const xs=[0,...xCuts,data.drawer.w],ys=[0,...yCuts,data.drawer.h],jobs=[];
       let assigned=0;
       for(let row=0;row<ys.length-1;row++)for(let col=0;col<xs.length-1;col++) {

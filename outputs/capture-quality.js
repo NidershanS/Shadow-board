@@ -175,8 +175,8 @@ function setCaliperLength(tool, measured) {
   const instancePulls = items.map(item => movePulls(itemPulls(item)));
   tool.defaultPulls = movePulls(tool.defaultPulls);
   Object.assign(tool, norm, { pocketPoints:norm.points, captureOrigin: origin, fitStatus: "" });
-  defaultToolCurve(tool);
   capture.measuredLength = measured;
+  defaultToolCurve(tool);
   items.forEach((item, i) => {
     item.pulls = instancePulls[i];
     invalidateContourCache(item);

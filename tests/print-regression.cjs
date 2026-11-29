@@ -44,6 +44,20 @@ const result=await page.evaluate(()=>{
    throw Error('Nominal smoothing exceeded its displacement budget');
  const opening=shellGeometry.opening(cut[0].points,[{x:20,y:60}],12);
  if(Math.min(...opening.map(p=>p.x))!==8)throw Error('Notch is not centered on the pocket edge');
+ const nominal = cut[0].points;
+ const {origin,...pocket} = makeRoundPocket(nominal,2);
+ const tool = {...pocket,pocketPoints:pocket.points,captureOrigin:origin,capture:{points:nominal,clearance:2}};
+ const anchor = {x:20-origin.x,y:60-origin.y};
+ const exact = shellGeometry.roundOpening(nominal,2).map(p=>({x:p.x-origin.x,y:p.y-origin.y}));
+ el.fingerInput.value=12;
+ tool.defaultPulls=[anchor];
+ const notched = defaultToolCurve(tool);
+ const missing = shellGeometry.minus([shellGeometry.path(exact)],[shellGeometry.path(notched.points)]);
+ if (shellGeometry.area(missing)>1e-7) throw Error('Notched cut trims the round offset');
+ if (tool.points!==pocket.points || tool.pocketPoints!==pocket.points) throw Error('Notches leaked into the nominal contour');
+ if (Math.abs(bboxPoints(notched.points).x0 - (anchor.x-12))>1e-4) throw Error('Notch radius changed after union');
+ if (!makeDxf([{layer:'CUT',...notched}],drawer).includes('AcDbPolyline') ||
+     !/d="M[^"]+L/.test(makeSvg([notched],drawer))) throw Error('Notched contour lost its export path');
  if(shellGeometry.dimensions({thickness:18},{depth:30}).depth!==18)throw Error('Wall depth cap failed');
  const curve=fitCutCurve(cut[0].points);
  for(let i=0;i<curve.spans.length;i++){

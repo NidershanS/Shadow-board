@@ -31,12 +31,13 @@ function createInvertedShellGeometry() {
   }
   function roundOpening(points, clearance) {
     if (clearance===0) return points;
-    const offsetter = new C.ClipperOffset(2, .006*units);
+    const offsetter = new C.ClipperOffset(2, Math.min(.006,clearance/20)*units);
     offsetter.AddPath(path(points),C.JoinType.jtRound,C.EndType.etClosedPolygon);
     const rings = new C.Paths();
     offsetter.Execute(rings, clearance*units);
-    if (rings.length!==1) throw Error("Round clearance did not produce one outline.");
-    const ring = rings[0].map(mm);
+    const outer = rings.filter(C.Clipper.Orientation);
+    if (outer.length!==1) throw Error("Round clearance did not produce one outline.");
+    const ring = outer[0].map(mm);
     return [...ring,ring[0]];
   }
   function dimensions(settings, ent = {}) {
@@ -45,14 +46,17 @@ function createInvertedShellGeometry() {
     const depth = Math.min(height, Math.max(plate, Number(ent.depth) || 15));
     return {height, plate, depth};
   }
-  function opening(points, anchors, radius) {
+  function opening(points, anchors, radius, exactOffset) {
     const circles = anchors.map(center => path(Array.from({length:120}, (_,i) => {
       const theta = i * Math.PI / 60;
       return {x:center.x + radius*Math.cos(theta), y:center.y + radius*Math.sin(theta)};
     })));
-    const polygons = boolean(C.ClipType.ctUnion,[path(points), ...circles]);
-    if (polygons.length !== 1) return points;
-    const ring = C.Clipper.CleanPolygon(polygons[0][0], .006 * units).map(mm);
+    const pocket = [path(points)];
+    // Cover sub-micron deviations from integer-grid intersection rounding.
+    if (exactOffset) pocket.push(path(roundOpening(exactOffset,.0001)));
+    const polygons = boolean(C.ClipType.ctUnion,[...pocket, ...circles]);
+    const outer = polygons.find(([ring])=>C.Clipper.PointInPolygon(pocket[0][0],ring)!==0)?.[0];
+    const ring = outer ? outer.map(mm) : points;
     return [...ring, ring[0]];
   }
 
