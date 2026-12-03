@@ -534,6 +534,7 @@
               <label>Gap repair mm<input id="metalRepairInput" type="number" value="7" min="0" step="0.5"></label>
             </div>
             <div class="grid2">
+              <label><input type="checkbox" id="lensCorrection"> Estimate lens distortion from paper edges</label>
               <label>Smooth mm<input id="smoothInput" type="number" value="1.5" min="0.05" step="0.05"></label>
               <label>Point spacing mm<input id="spacingInput" type="number" value="0.25" readonly></label>
             </div>
@@ -973,6 +974,7 @@
           drawerH: Number(el.drawerH.value),
           offset: Number(el.offsetInput.value),
           metalRepair: Number(el.metalRepairInput.value),
+          lensCorrection: document.getElementById("lensCorrection").checked,
           smooth: Number(el.smoothInput.value),
           spacing: Number(el.spacingInput.value),
           arrangeSpacing: Number(el.arrangeSpacingInput.value),
@@ -1042,6 +1044,7 @@
       el.drawerH.value = settings.drawerH || 390;
       el.offsetInput.value = settings.offset ?? 2;
       el.metalRepairInput.value = settings.metalRepair ?? 7;
+      document.getElementById("lensCorrection").checked=settings.lensCorrection===true;
       el.smoothInput.value = Number(settings.smooth) > 0 ? settings.smooth : 1.5;
       el.spacingInput.value = .25;
       el.arrangeSpacingInput.value = settings.arrangeSpacing ?? 10;
@@ -1747,6 +1750,7 @@
       const sx = img.naturalWidth / w;
       const sy = img.naturalHeight / h;
       return {
+        lensK: document.getElementById("lensCorrection").checked ? estimatePaperLens(boundary,quad,w,h) : 0,
         corners: quad.map(p => ({ x: p.x * sx, y: p.y * sy })),
         confidence: paperConfidence(mask, w, h, quad)
       };
@@ -1771,7 +1775,43 @@
       };
     }
 
-    async function warpPaper(img, corners, paper) {
+    // Pixel centre is the distortion centre; half the image diagonal is
+    // unit radius. Undistorted radius = distorted radius / (1+k*r²).
+    function lensPoint(p,w,h,k,inverse=false) {
+      const cx=(w-1)/2,cy=(h-1)/2,dx=p.x-cx,dy=p.y-cy;
+      const kr2=k*(dx*dx+dy*dy)/(cx*cx+cy*cy);
+      const scale=inverse ? 2/(1+Math.sqrt(1-4*kr2)) : 1/(1+kr2);
+      return {x:cx+dx*scale,y:cy+dy*scale};
+    }
+
+    function estimatePaperLens(boundary,quad,w,h) {
+      const sides=quad.map((a,i)=>{
+        const b=quad[(i+1)%4],dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy);
+        return boundary.filter(p=>{
+          const t=((p.x-a.x)*dx+(p.y-a.y)*dy)/(len*len);
+          return t>.08 && t<.92 && Math.abs((p.x-a.x)*dy-(p.y-a.y)*dx)<len*Math.max(3,len*.03);
+        });
+      });
+      if(sides.some(side=>side.length<12)) return 0;
+      function rms(k) {
+        let sum=0,count=0;
+        for(const side of sides) {
+          const samples=side.map(p=>lensPoint(p,w,h,k)),line=fitLine(samples);
+          for(const p of samples) sum+=lineDistance(p,line)**2;
+          count+=samples.length;
+        }
+        return Math.sqrt(sum/count);
+      }
+      const baseline=rms(0);
+      let best=.02,error=rms(best);
+      for(let i=-60;i<=60;i++) {
+        const k=i/1000,value=rms(k);
+        if(value<error) {best=k;error=value;}
+      }
+      return baseline>1e-8 && error<=baseline*.85 ? best : 0;
+    }
+
+    async function warpPaper(img, corners, paper,k=0) {
       const size = orientedPaper(corners, paper);
       const outW = Math.max(32, Math.round(size.w * PROC_PX_PER_MM));
       const outH = Math.max(32, Math.round(size.h * PROC_PX_PER_MM));
@@ -1781,11 +1821,12 @@
       const srcCorners = corners.map(p => ({ x: p.x * sx, y: p.y * sy }));
       const H = homographyFrom(
         [{ x: 0, y: 0 }, { x: outW, y: 0 }, { x: outW, y: outH }, { x: 0, y: outH }],
-        srcCorners
+        srcCorners.map(p=>k ? lensPoint(p,srcCanvas.width,srcCanvas.height,k) : p)
       );
       if (!H) throw paperError(img, "Could not rectify the paper. Place the corners yourself.");
       for (let i = 0; i < 4; i++) {
-        const back = applyH(H, i === 0 || i === 3 ? 0 : outW, i < 2 ? 0 : outH);
+        let back = applyH(H, i === 0 || i === 3 ? 0 : outW, i < 2 ? 0 : outH);
+        if(k) back=lensPoint(back,srcCanvas.width,srcCanvas.height,k,true);
         if (!Number.isFinite(back.x) || Math.hypot(back.x - srcCorners[i].x, back.y - srcCorners[i].y) > 1.5) {
           throw paperError(img, "Could not rectify the paper. Place the corners yourself.");
         }
@@ -1803,8 +1844,9 @@
         const row = y * outW * 4;
         for (let x = 0; x < outW; x++) {
           const den = H[6] * x + H[7] * y + H[8];
-          const fx = (H[0] * x + H[1] * y + H[2]) / den;
-          const fy = (H[3] * x + H[4] * y + H[5]) / den;
+          let fx = (H[0] * x + H[1] * y + H[2]) / den;
+          let fy = (H[3] * x + H[4] * y + H[5]) / den;
+          if(k) ({x:fx,y:fy}=lensPoint({x:fx,y:fy},sw,sh,k,true));
           const o = row + x * 4;
           if (fx < 0 || fy < 0 || fx >= sw - 1 || fy >= sh - 1) {
             dst[o] = dst[o + 1] = dst[o + 2] = 255;
@@ -1839,7 +1881,7 @@
         return page;
       }
       const found = findPaperCorners(img);
-      const page = await warpPaper(img, found.corners, paper);
+      const page = await warpPaper(img, found.corners, paper,found.lensK);
       page.confidence = found.confidence;
       page.manual = false;
       return page;
@@ -6568,7 +6610,7 @@ function conformMesh(tris) {
         if (state.view === "arrange") drawLayout();
       });
     });
-    [el.offsetInput, el.metalRepairInput, el.smoothInput, el.spacingInput].forEach(input => {
+    [el.offsetInput, el.metalRepairInput, el.smoothInput, el.spacingInput,document.getElementById("lensCorrection")].forEach(input => {
       input.addEventListener("input", () => {
         if (el.previewModal.classList.contains("hidden") || !state.previewToolId) return;
         clearTimeout(showPreview._tuneTimer);
