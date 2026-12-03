@@ -2452,7 +2452,8 @@
     }
 
     function smoothDetectionContour(points,spacingMm=.25,sigmaMm=1.5,raw=points) {
-      const limit=.26*PROC_PX_PER_MM;
+      // Reserve 0.1 µm for numerical certification of the 0.295 mm tube.
+      const limit=(.295-.0001)*PROC_PX_PER_MM;
       // Half a reference span must fit inside the tube even at a hairpin.
       const anchors=resampleClosed(raw,Math.min(.25,spacingMm)*PROC_PX_PER_MM);
       const count=anchors.length-1;
@@ -2491,7 +2492,7 @@
         result[count]=result[0];
         // A chord can replace a run of samples when it covers the entire
         // pixel span. Keep the arc-length indexing for the next Gaussian.
-        const knots=[result[0]];
+        const knots=[result[0]], boundaries=[0];
         for(let start=0;start<count;){
           let end=start+1;
           for(let trial=end+1;trial<=count;trial++){
@@ -2507,15 +2508,41 @@
             result[k]={x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y)};
           }
           knots.push(result[end]);
+          boundaries.push(end);
           start=end;
         }
-        return lastPass ? knots : result;
+        if(!lastPass) return result;
+        // Relax shallow turns toward the adjacent chord. Certify both
+        // incident edges after each move, including the closing edge.
+        const n=knots.length-1;
+        function covered(edge,a,b){
+          for(let k=boundaries[edge];k<boundaries[edge+1];k++){
+            if(!spans[k].every(p=>pointSegmentDistance(p,a,b)<=limit)) return false;
+          }
+          return true;
+        }
+        for(let i=0;i<n;i++){
+          const prev=(i+n-1)%n,next=(i+1)%n;
+          const a=knots[prev],p=knots[i],b=knots[next];
+          const u=dist(a,p),v=dist(p,b);
+          if(!u || !v || (a.x-p.x)*(p.x-b.x)+(a.y-p.y)*(p.y-b.y)<Math.cos(Math.PI/6)*u*v) continue;
+          const target=closestPointOnSegment(p,a,b);
+          for(const fraction of [.5,.25,.125]){
+            const q=clamp(p,target,Math.min(.04*PROC_PX_PER_MM,dist(p,target)*fraction));
+            if(dist(q,anchors[boundaries[i]])<=limit && covered(prev,a,q) && covered(i,q,b)){
+              knots[i]=q;
+              break;
+            }
+          }
+        }
+        knots[n]=knots[0];
+        return knots;
       }
       const spacing=stride/PROC_PX_PER_MM;
       let curve=project(gaussianSmooth(samples,sigmaMm/spacing,1));
-      for(let pass=0;pass<3;pass++){
+      for(let pass=0;pass<5;pass++){
         const bounded=curve.map((p,i)=>clamp(samples[i],p,.25*PROC_PX_PER_MM));
-        curve=project(gaussianSmooth(bounded,.8/spacing,1),pass===2);
+        curve=project(gaussianSmooth(bounded,.8/spacing,1),pass===4);
       }
       return curve;
     }
