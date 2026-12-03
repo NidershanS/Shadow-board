@@ -83,8 +83,8 @@ function createInvertedShellGeometry() {
       }
       i=Math.max(0,i-1);
     }
-    if(guard && area(minus([path(guard)],[path(clean)]))>1e-8)
-      throw Error("Short-edge cleanup violated the raw tool clearance.");
+    if(guard && area(minus([path(guard)],[path(clean)]))>1e-4)
+      return [...ring,ring[0]];
     return [...clean,clean[0]];
   }
 

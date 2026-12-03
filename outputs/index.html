@@ -2677,7 +2677,7 @@
         const part = parts[k];
         const raw = traceMask(part.mask,part.w,part.h);
         if (!raw || raw.length < 8) continue;
-        const nominalContour = smoothDetectionContour(traceMask(blurMask(part.mask,part.w,part.h),part.w,part.h,true),.25,Number(el.smoothInput.value),raw);
+        const nominalContour = smoothDetectionContour(traceMask(blurMask(part.mask,part.w,part.h),part.w,part.h,true),.25,Number(el.smoothInput.value));
         const nominal = normalizeMm(nominalContour);
         if (nominal.width < 2 || nominal.height < 2) continue;
         const {origin:captureOrigin,...norm} = makeRoundPocket(nominal.points,clearance);
@@ -3586,7 +3586,7 @@
         return used.height * 100000 + used.width * 800 + waste;
       }
 
-      function arrangeForTiles(orders, rotations) {
+      function arrangeForTiles(orders) {
         const {maxW,maxH} = bedLimits();
         if (Math.min(maxW,maxH) <= 30 || dw <= maxW && dh <= maxH) return null;
 
@@ -3624,7 +3624,7 @@
           }
           return layouts.reverse();
         }
-        const options = new Map(arrangeEntries.map(entry => [entry, rotations.map(rot => {
+        const options = new Map(arrangeEntries.map(entry => [entry, nestRotations().map(rot => {
           const fp = rotatedFootprint(entry.item,rot);
           const polygons = rotatedCollisionPolygons(entry.item,rot);
           const reduced = simplifyClosedLoop(polygons[0],.4);
@@ -3638,7 +3638,6 @@
         });
         const xLayouts = bands(dw,maxW);
         const yLayouts = bands(dh,maxH);
-        if (yLayouts[0].length===3) yLayouts.sort((a,b)=>Math.abs(a[1]-dh*.56)-Math.abs(b[1]-dh*.56));
         for (const xs of xLayouts) {
           for (const ys of yLayouts) {
             if (shouldStop()) return null;
@@ -3972,7 +3971,7 @@
         updateBusy("Arranging contours...", `Finding a ${modeName.toLowerCase()} starting layout.`, 4);
         await nextFrame();
         const baselineOrder = [...arrangeEntries].sort((a, b) => b.height - a.height || b.area - a.area);
-        let result = arrangeForTiles(orders,NEST_ROTATIONS_TIDY) || (!tidy && arrangeForTiles(orders,nestRotations())) || fastBboxArrange(baselineOrder) ||
+        let result = arrangeForTiles(orders) || fastBboxArrange(baselineOrder) ||
           safeShelfArrange(baselineOrder) || partialFastArrange(baselineOrder);
         if (result) {
           applyPlacements(result);
@@ -4979,16 +4978,7 @@
           const br = padded[(y + 1) * pw + x + 1], bl = padded[(y + 1) * pw + x];
           const idx = tl | (tr << 1) | (br << 2) | (bl << 3);
           const segs = SEGMENTS[idx] || [];
-          function crossing(edge) {
-            const p=edgePoint(x-1,y-1,edge);
-            if (!interpolate) return p;
-            const horizontal=edge==="T" || edge==="B";
-            const low=edge==="B"?bl:edge==="R"?tr:tl;
-            const high=edge==="T"?tr:edge==="L"?bl:br;
-            p[horizontal?0:1]+=2*(.5-low)/(high-low)-1;
-            return p;
-          }
-          for (const [a,b] of segs) add(crossing(a),crossing(b));
+          for (const [a,b] of segs) add(edgePoint(x-1,y-1,a),edgePoint(x-1,y-1,b));
         }
       }
       const used = new Set();
@@ -5161,8 +5151,9 @@ function conformMesh(tris) {
     }
 
     function fitCutCurve(outline, smoothingMm = .20, spacingMm = .5) {
+      if (smoothingMm === 0) return {points:outline.slice()};
       const samples = resampleClosed(outline,spacingMm);
-      const controls = gaussianSmooth(samples,smoothingMm,spacingMm);
+      const controls = gaussianSmooth(samples,smoothingMm/spacingMm,1);
       return createCutCurve(controls.slice(0,-1),.012);
     }
 
