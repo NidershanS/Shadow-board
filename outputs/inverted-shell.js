@@ -46,7 +46,7 @@ function createInvertedShellGeometry() {
     const depth = Math.min(height, Math.max(plate, Number(ent.depth) || 15));
     return {height, plate, depth};
   }
-  function opening(points, anchors, radius, exactOffset) {
+  function opening(points, anchors, radius, exactOffset, guard) {
     const circles = anchors.map(center => path(Array.from({length:120}, (_,i) => {
       const theta = i * Math.PI / 60;
       return {x:center.x + radius*Math.cos(theta), y:center.y + radius*Math.sin(theta)};
@@ -54,10 +54,38 @@ function createInvertedShellGeometry() {
     const pocket = [path(points)];
     // Cover sub-micron deviations from integer-grid intersection rounding.
     if (exactOffset) pocket.push(path(roundOpening(exactOffset,.0001)));
+    if (guard) pocket.push(path(guard));
     const polygons = boolean(C.ClipType.ctUnion,[...pocket, ...circles]);
     const outer = polygons.find(([ring])=>C.Clipper.PointInPolygon(pocket[0][0],ring)!==0)?.[0];
     const ring = outer ? outer.map(mm) : points;
-    return [...ring, ring[0]];
+    const clean=ring.slice();
+    const winding=C.Clipper.Orientation(clean.map(p=>({X:p.x,Y:p.y}))) ? 1 : -1;
+    const cross=(a,b)=>a.x*b.y-a.y*b.x;
+    const diff=(a,b)=>({x:a.x-b.x,y:a.y-b.y});
+    // Removing a concave vertex expands the ring. For a short convex
+    // bevel, intersect the two adjacent support lines to cover both tips.
+    for(let i=0;i<clean.length && clean.length>3;) {
+      const n=clean.length,j=(i+1)%n,a=clean[i],b=clean[j];
+      if(Math.hypot(a.x-b.x,a.y-b.y)>=.0101) { i++; continue; }
+      const prev=clean[(i+n-1)%n],next=clean[(j+1)%n];
+      const u=diff(a,prev),v=diff(next,b),edge=diff(b,a);
+      if(winding*cross(u,edge)<=0) clean.splice(i,1);
+      else if(winding*cross(edge,v)<=0) clean.splice(j,1);
+      else {
+        const t=cross(edge,v)/cross(u,v);
+        if(!Number.isFinite(t) || Math.abs(t)*Math.hypot(u.x,u.y)>.02) {
+          // Keep a real acute tip while collapsing its tiny bevel.
+          clean.splice(j,1);
+        } else {
+          clean[i]={x:a.x+t*u.x,y:a.y+t*u.y};
+          clean.splice(j,1);
+        }
+      }
+      i=Math.max(0,i-1);
+    }
+    if(guard && area(minus([path(guard)],[path(clean)]))>1e-8)
+      throw Error("Short-edge cleanup violated the raw tool clearance.");
+    return [...clean,clean[0]];
   }
 
   function build(entities, drawer, settings) {

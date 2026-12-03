@@ -143,6 +143,7 @@ function restoreCaptureMetadata(value) {
       value.points.some(p => !Number.isFinite(p?.x) || !Number.isFinite(p?.y))) return null;
   const kind = Object.hasOwn(CAPTURE_PROFILES, value.kind) ? value.kind : "";
   return {
+    rawTrace:Array.isArray(value.rawTrace) && value.rawTrace.every(p=>Number.isFinite(p?.x)&&Number.isFinite(p?.y)) ? value.rawTrace : null,
     points: value.points,
     clearance: Number.isFinite(value.clearance) ? Math.max(0, value.clearance) : 0,
     shape: captureShape(value.points),

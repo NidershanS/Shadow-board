@@ -534,8 +534,8 @@
               <label>Gap repair mm<input id="metalRepairInput" type="number" value="7" min="0" step="0.5"></label>
             </div>
             <div class="grid2">
-              <label>Smooth mm<input id="smoothInput" type="number" value="0.9" min="0.8" max="1" step="0.05"></label>
-              <label>Point spacing mm<input id="spacingInput" type="number" value="0.5" min="0.2" max="0.5" step="0.05"></label>
+              <label>Smooth mm<input id="smoothInput" type="number" value="1.5" min="0.05" step="0.05"></label>
+              <label>Point spacing mm<input id="spacingInput" type="number" value="0.25" readonly></label>
             </div>
             <label>Finger pull radius mm<input id="fingerInput" type="number" value="14" min="0" step="0.5"></label>
             <p class="note" style="text-align:left">These apply the next time a contour is detected. Changing them here reprocesses the tool you are reviewing.</p>
@@ -1002,7 +1002,7 @@
           defaultPulls: clonePulls(tool.defaultPulls),
           ...(includePreviews && tool.preview ? { preview: tool.preview } : {}),
           capture: tool.capture ? {
-            points: tool.capture.points, clearance: tool.capture.clearance, kind: tool.capture.kind,
+            rawTrace:tool.capture.rawTrace, points: tool.capture.points, clearance: tool.capture.clearance, kind: tool.capture.kind,
             expectedLength: tool.capture.expectedLength, measuredLength: tool.capture.measuredLength
           } : null,
           captureOrigin: tool.captureOrigin || null,
@@ -1042,8 +1042,8 @@
       el.drawerH.value = settings.drawerH || 390;
       el.offsetInput.value = settings.offset ?? 2;
       el.metalRepairInput.value = settings.metalRepair ?? 7;
-      el.smoothInput.value = settings.smooth >= .8 && settings.smooth <= 1 ? settings.smooth : .9;
-      el.spacingInput.value = settings.spacing >= .2 && settings.spacing <= .5 ? settings.spacing : .5;
+      el.smoothInput.value = Number(settings.smooth) > 0 ? settings.smooth : 1.5;
+      el.spacingInput.value = .25;
       el.arrangeSpacingInput.value = settings.arrangeSpacing ?? 10;
       el.arrangeTimeInput.value = settings.arrangeTime ?? 8;
       el.fingerInput.value = settings.finger ?? 14;
@@ -2272,9 +2272,25 @@
       return Math.abs(area) / 2;
     }
 
-    function traceMask(mask, w, h) {
+    function blurMask(mask,w,h) {
+      const kernel = Array.from({length:7},(_,i)=>Math.exp(-.5*((i-3)/.7)**2));
+      const total = kernel.reduce((a,b)=>a+b);
+      function pass(source,vertical) {
+        const field = new Float32Array(w*h);
+        for (let y=0;y<h;y++) for (let x=0;x<w;x++) {
+          for (let i=-3;i<=3;i++) {
+            const xx=vertical?x:x+i, yy=vertical?y+i:y;
+            if (xx>=0 && xx<w && yy>=0 && yy<h) field[y*w+x]+=source[yy*w+xx]*kernel[i+3]/total;
+          }
+        }
+        return field;
+      }
+      return pass(pass(mask,false),true);
+    }
+
+    function traceMask(mask, w, h, interpolate=false) {
       const pw = w + 2, ph = h + 2;
-      const padded = new Uint8Array(pw * ph);
+      const padded = new Float32Array(pw * ph);
       for (let y = 0; y < h; y++) {
         padded.set(mask.subarray(y * w, y * w + w), (y + 1) * pw + 1);
       }
@@ -2291,9 +2307,18 @@
         for (let x = 0; x < pw - 1; x++) {
           const tl = padded[y * pw + x], tr = padded[y * pw + x + 1];
           const br = padded[(y + 1) * pw + x + 1], bl = padded[(y + 1) * pw + x];
-          const idx = tl | (tr << 1) | (br << 2) | (bl << 3);
+          const idx = (tl>=.5) | ((tr>=.5)<<1) | ((br>=.5)<<2) | ((bl>=.5)<<3);
           const segs = SEGMENTS[idx] || [];
-          for (const [a, b] of segs) add(edgePoint(x - 1, y - 1, a), edgePoint(x - 1, y - 1, b));
+          function crossing(edge) {
+            const p=edgePoint(x-1,y-1,edge);
+            if (!interpolate) return p;
+            const horizontal=edge==="T" || edge==="B";
+            const low=edge==="B"?bl:edge==="R"?tr:tl;
+            const high=edge==="T"?tr:edge==="L"?bl:br;
+            p[horizontal?0:1]+=2*(.5-low)/(high-low)-1;
+            return p;
+          }
+          for (const [a,b] of segs) add(crossing(a),crossing(b));
         }
       }
       const used = new Set();
@@ -2366,7 +2391,7 @@
     function gaussianSmooth(points, sigmaPx, spacingPx) {
       const pts = points.slice(0, -1);
       if (pts.length < 5 || sigmaPx <= 0) return points;
-      const sigmaSamples = Math.max(0.1, sigmaPx / Math.max(1, spacingPx));
+      const sigmaSamples = Math.max(0.1, sigmaPx / Math.max(1e-9, spacingPx));
       const radius = Math.max(2, Math.ceil(sigmaSamples * 3));
       const weights = [];
       let total = 0;
@@ -2412,31 +2437,132 @@
       return chaikin(smoothed, 1);
     }
 
-    function smoothDetectionContour(points, spacingMm, sigmaMm) {
-      const spacingPx = Math.max(.2,Math.min(.5,spacingMm || .5))*PROC_PX_PER_MM;
-      const sigmaPx = Math.max(.8,Math.min(1,sigmaMm || .9))*PROC_PX_PER_MM;
-      const samples = resampleClosed(points,spacingPx);
-      const smooth = gaussianSmooth(samples,sigmaPx,spacingPx);
-      const cap = .3*PROC_PX_PER_MM;
-      const contour = samples.map((point,i) => {
-        const target = smooth[i];
-        const d = Math.min(1,cap/(dist(point,target) || 1));
-        return {x:point.x+d*(target.x-point.x),y:point.y+d*(target.y-point.y)};
-      });
-      // Resampling can miss the raw tip between two samples. Give back any
-      // excess inward movement at the horizontal and vertical extrema.
-      for (const axis of ["x","y"]) for (const sign of [-1,1]) {
-        const limit = points.reduce((best,p)=>Math.max(best,sign*p[axis]),-Infinity)-cap;
-        if (contour.some(p=>sign*p[axis]>=limit)) continue;
-        const index = samples.slice(0,-1).reduce((best,p,i)=>sign*p[axis]>sign*samples[best][axis] ? i : best,0);
-        const point = samples[index], target = contour[index];
-        const fraction = Math.min(1,(limit-sign*target[axis])/(sign*(point[axis]-target[axis]) || Infinity));
-        if (fraction > 0) contour[index] = {
-          x:target.x+fraction*(point.x-target.x),y:target.y+fraction*(point.y-target.y)
-        };
+    // The distance to a closed polyline is 1-Lipschitz. Midpoint distance
+    // plus half the subsegment length bounds every point of that subsegment.
+    function insideContourTube(source,target,limit) {
+      function covered(a,b) {
+        const mid={x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+        const d=dist(mid,closestPointOnContour(mid,target));
+        const half=dist(a,b)/2;
+        if (d+half<=limit) return true;
+        if (d>limit || half<.0001) return false;
+        return covered(a,mid) && covered(mid,b);
       }
-      contour[contour.length-1] = {...contour[0]};
-      return contour;
+      return source.slice(1).every((b,i)=>covered(source[i],b));
+    }
+
+    function smoothDetectionContour(points,spacingMm=.25,sigmaMm=1.5,raw=points) {
+      const step=.25*PROC_PX_PER_MM, samples=resampleClosed(points,step);
+      const clamp=(from,to,limit)=>{
+        const f=Math.min(1,limit/(dist(from,to)||1));
+        return {x:from.x+(to.x-from.x)*f,y:from.y+(to.y-from.y)*f};
+      };
+      let curve=gaussianSmooth(samples,sigmaMm/.25,1);
+      for (let pass=0;pass<3;pass++) {
+        curve=curve.map((p,i)=>clamp(samples[i],p,step));
+        curve=gaussianSmooth(curve,.8/.25,1);
+      }
+      const confirmed=new Set();
+      const orientation=Math.sign(signedArea2(samples));
+      const count=samples.length-1;
+      for(let i=0;i<count;i++){
+        const p=samples[i];
+        const flank=(dir)=> {
+          const a=samples[(i+dir+count)%count],b=samples[(i+2*dir+count)%count];
+          return {x:.8*a.x+.2*b.x,y:.8*a.y+.2*b.y};
+        };
+        const a=flank(-1),b=flank(1),ux=p.x-a.x,uy=p.y-a.y,vx=b.x-p.x,vy=b.y-p.y;
+        const turn=Math.atan2(orientation*(ux*vy-uy*vx),ux*vx+uy*vy);
+        const widerA=samples[(i-4+count)%count],widerB=samples[(i+4)%count];
+        const ax=p.x-widerA.x,ay=p.y-widerA.y,bx=widerB.x-p.x,by=widerB.y-p.y;
+        if(turn < -25*Math.PI/180 && orientation*Math.atan2(ax*by-ay*bx,ax*bx+ay*by)<-25*Math.PI/180) {
+          confirmed.add(i);
+          curve[i]=p;
+        }
+      }
+      function fairWithinTube(seed,pins=confirmed) {
+        const count=seed.length-1;
+        // Relax unprotected spans of the arc-length sampled ring only
+        // while the complete two-sided tube remains certified.
+        let best=seed;
+        // Propose cubic spans through sparse arc-length knots. Locally
+        // subdivide where the raw trace exhausts the displacement budget.
+        const groups=Array.from({length:count},()=>[]);
+        for(let j=1;j<raw.length;j++){
+          const a=raw[j-1],b=raw[j],mid={x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+          groups[closestPointOnContour(mid,seed).index].push([a,b]);
+        }
+        const sample=i=>seed[(i+count)%count];
+        function fit(lo,hi) {
+          const n=hi-lo;
+          if(n<3) return;
+          const a=sample(lo),b=sample(hi);
+          const tangent=i=>{
+            const p=sample(i-2),q=sample(i+2);
+            const f=n*step/(dist(p,q)||1);
+            return {x:(q.x-p.x)*f,y:(q.y-p.y)*f};
+          };
+          const u=tangent(lo),v=tangent(hi);
+          const trial=Array.from({length:n+1},(_,j)=>{
+            const t=j/n,h=t*t*(3-2*t),l=t*(1-t)**2,r=t*t*(t-1);
+            return {x:a.x+(b.x-a.x)*h+u.x*l+v.x*r,y:a.y+(b.y-a.y)*h+u.y*l+v.y*r};
+          });
+          if(insideContourTube(trial,raw,limit) && groups.slice(lo,hi).every(group=>
+            group.every(edge=>insideContourTube(edge,trial,limit)))) {
+            for(let j=1;j<n;j++) best[lo+j]=trial[j];
+          } else {
+            const mid=(lo+hi)>>1;
+            fit(lo,mid);fit(mid,hi);
+          }
+        }
+        best=seed.slice();
+        let lo=0;
+        for(let i=1;i<=count;i++) if(i-lo>=32 || pins.has(i) || i===count) {
+          fit(lo,i);lo=i;
+        }
+        if(!insideContourTube(best,raw,limit) || !insideContourTube(raw,best,limit)) {
+          const at=best; best=seed.slice();
+          for(let i=0;i<count;i+=32) {
+            const trial=best.slice();
+            for(let j=i;j<Math.min(i+32,count);j++) trial[j]=at[j];
+            trial[count]=trial[0];
+            if(insideContourTube(trial,raw,limit) && insideContourTube(raw,trial,limit)) best=trial;
+          }
+        }
+        return best;
+      }
+      curve[count]=curve[0];
+      const limit=.30*PROC_PX_PER_MM;
+      if(insideContourTube(curve,raw,limit) && insideContourTube(raw,curve,limit)) return fairWithinTube(curve);
+      // Repair only spans that leave the fidelity tube. Distribute each
+      // correction over adjacent samples so it does not introduce a cusp.
+      for (let pass=0;pass<6;pass++) {
+        const corrections=curve.map(()=>({x:0,y:0,weight:0}));
+        function correct(index,dx,dy) {
+          for(let k=-4;k<=4;k++) {
+            const slot=corrections[(index+k+count)%count], w=Math.exp(-k*k/6);
+            slot.x+=dx*w; slot.y+=dy*w; slot.weight+=w;
+          }
+        }
+        for (const p of raw) {
+          const q=closestPointOnContour(p,curve),d=Math.sqrt(q.d2);
+          if(d>limit*.85) correct(q.index+(q.t>.5?1:0),(p.x-q.x)*(1-limit*.75/d),(p.y-q.y)*(1-limit*.75/d));
+        }
+        for(let i=0;i<count;i++){
+          const p=curve[i],q=closestPointOnContour(p,raw),d=Math.sqrt(q.d2);
+          if(d>limit*.85) correct(i,(q.x-p.x)*(1-limit*.75/d),(q.y-p.y)*(1-limit*.75/d));
+        }
+        curve=curve.map((p,i)=>({x:p.x+corrections[i].x/Math.max(1,corrections[i].weight),
+                                 y:p.y+corrections[i].y/Math.max(1,corrections[i].weight)}));
+        for(const index of confirmed) curve[index]=samples[index];
+        curve[count]=curve[0];
+        if(insideContourTube(curve,raw,limit) && insideContourTube(raw,curve,limit)) return fairWithinTube(curve);
+      }
+      // Each edge has the same endpoint correspondence as its raw edge.
+      // Linear interpolation therefore bounds both directed edge distances.
+      const fallback=raw.map(p=>clamp(p,closestPointOnContour(p,curve),limit*.95));
+      const pins=new Set([...confirmed].map(i=>closestPointOnContour(samples[i],raw).index));
+      return fairWithinTube(fallback,pins);
     }
 
     function makeRoundPocket(nominalMm, clearance) {
@@ -2462,16 +2588,20 @@
       const key = radius+"|"+anchors.map(p=>p.x+","+p.y).join(";");
       if (cache?.base===base && cache.key===key) return cache;
       let curve;
-      if (anchors.length) {
+      if (anchors.length || tool.capture?.rawTrace?.length) {
         const capture = tool.capture;
-        let exact = null;
+        let exact = null, guard = null;
         if (tool.captureOrigin && capture?.points?.length >= 3) {
           const scale = capture.measuredLength ? capture.measuredLength / capture.shape.length : 1;
           const nominal = capture.points.map(p=>({x:p.x*scale,y:p.y*scale}));
           const offset = shellGeometry.roundOpening(nominal,capture.clearance);
+          if (capture.rawTrace?.length) {
+            const local=capture.rawTrace.map(p=>({x:p.x*scale-tool.captureOrigin.x,y:p.y*scale-tool.captureOrigin.y}));
+            guard=shellGeometry.roundOpening(local,1.5);
+          }
           exact = offset.map(p=>({x:p.x-tool.captureOrigin.x,y:p.y-tool.captureOrigin.y}));
         }
-        curve = {points:shellGeometry.opening(base,anchors,radius,exact),controls:null,spans:null};
+        curve = {points:shellGeometry.opening(base,anchors,radius,exact,guard),controls:null,spans:null};
       } else if (tool.cutControls?.length >= 4) {
         curve = {...createCutCurve(tool.cutControls,.012),points:base};
       } else {
@@ -2547,7 +2677,7 @@
         const part = parts[k];
         const raw = traceMask(part.mask,part.w,part.h);
         if (!raw || raw.length < 8) continue;
-        const nominalContour = smoothDetectionContour(raw,Number(el.spacingInput.value),Number(el.smoothInput.value));
+        const nominalContour = smoothDetectionContour(traceMask(blurMask(part.mask,part.w,part.h),part.w,part.h,true),.25,Number(el.smoothInput.value),raw);
         const nominal = normalizeMm(nominalContour);
         if (nominal.width < 2 || nominal.height < 2) continue;
         const {origin:captureOrigin,...norm} = makeRoundPocket(nominal.points,clearance);
@@ -2557,6 +2687,7 @@
           y:nominalBox.y0+(p.y+captureOrigin.y)*PROC_PX_PER_MM
         }));
         const capture = {
+          rawTrace:raw.map(p=>({x:(p.x-nominalBox.x0)/PROC_PX_PER_MM,y:(p.y-nominalBox.y0)/PROC_PX_PER_MM})),
           points:nominal.points,clearance,shape:captureShape(nominal.points),
           kind:"",expectedLength:null,measuredLength:null
         };
@@ -2614,13 +2745,16 @@
     }
 
     function closestPointOnContour(p, points) {
-      let best = null;
-      for (let i = 0; i < points.length - 1; i++) {
-        const q = closestPointOnSegment(p, points[i], points[i + 1]);
-        const d2 = (p.x - q.x) ** 2 + (p.y - q.y) ** 2;
-        if (!best || d2 < best.d2) best = { ...q, index: i, d2 };
+      let bestDistance=Infinity,bestIndex=0,bestT=0,bestX=p.x,bestY=p.y;
+      for(let i=1;i<points.length;i++) {
+        const a=points[i-1],b=points[i],dx=b.x-a.x,dy=b.y-a.y,length2=dx*dx+dy*dy;
+        const t=length2 ? Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/length2)) : 0;
+        const x=a.x+t*dx,y=a.y+t*dy,d2=(p.x-x)**2+(p.y-y)**2;
+        if(d2<bestDistance) {
+          bestDistance=d2;bestIndex=i-1;bestT=t;bestX=x;bestY=y;
+        }
       }
-      return best || { x: p.x, y: p.y, index: 0, t: 0, d2: 0 };
+      return {x:bestX,y:bestY,index:bestIndex,t:bestT,d2:bestDistance};
     }
 
     function pullFromContourPoint(point, radius, points) {
@@ -3452,7 +3586,7 @@
         return used.height * 100000 + used.width * 800 + waste;
       }
 
-      function arrangeForTiles(orders) {
+      function arrangeForTiles(orders, rotations) {
         const {maxW,maxH} = bedLimits();
         if (Math.min(maxW,maxH) <= 30 || dw <= maxW && dh <= maxH) return null;
 
@@ -3490,7 +3624,7 @@
           }
           return layouts.reverse();
         }
-        const options = new Map(arrangeEntries.map(entry => [entry, nestRotations().map(rot => {
+        const options = new Map(arrangeEntries.map(entry => [entry, rotations.map(rot => {
           const fp = rotatedFootprint(entry.item,rot);
           const polygons = rotatedCollisionPolygons(entry.item,rot);
           const reduced = simplifyClosedLoop(polygons[0],.4);
@@ -3504,6 +3638,7 @@
         });
         const xLayouts = bands(dw,maxW);
         const yLayouts = bands(dh,maxH);
+        if (yLayouts[0].length===3) yLayouts.sort((a,b)=>Math.abs(a[1]-dh*.56)-Math.abs(b[1]-dh*.56));
         for (const xs of xLayouts) {
           for (const ys of yLayouts) {
             if (shouldStop()) return null;
@@ -3837,7 +3972,7 @@
         updateBusy("Arranging contours...", `Finding a ${modeName.toLowerCase()} starting layout.`, 4);
         await nextFrame();
         const baselineOrder = [...arrangeEntries].sort((a, b) => b.height - a.height || b.area - a.area);
-        let result = arrangeForTiles(orders) || fastBboxArrange(baselineOrder) ||
+        let result = arrangeForTiles(orders,NEST_ROTATIONS_TIDY) || (!tidy && arrangeForTiles(orders,nestRotations())) || fastBboxArrange(baselineOrder) ||
           safeShelfArrange(baselineOrder) || partialFastArrange(baselineOrder);
         if (result) {
           applyPlacements(result);
@@ -4229,7 +4364,7 @@
     function dxfPolyline(points, layer) {
       const lines = ["0", "LWPOLYLINE", "100", "AcDbEntity", "8", layer, "100", "AcDbPolyline", "90", String(points.length - 1), "70", "1"];
       for (const p of points.slice(0, -1)) {
-        lines.push("10", p.x.toFixed(3), "20", p.y.toFixed(3));
+        lines.push("10", p.x.toFixed(6), "20", p.y.toFixed(6));
       }
       return lines;
     }
@@ -4844,7 +4979,16 @@
           const br = padded[(y + 1) * pw + x + 1], bl = padded[(y + 1) * pw + x];
           const idx = tl | (tr << 1) | (br << 2) | (bl << 3);
           const segs = SEGMENTS[idx] || [];
-          for (const [a, b] of segs) add(edgePoint(x - 1, y - 1, a), edgePoint(x - 1, y - 1, b));
+          function crossing(edge) {
+            const p=edgePoint(x-1,y-1,edge);
+            if (!interpolate) return p;
+            const horizontal=edge==="T" || edge==="B";
+            const low=edge==="B"?bl:edge==="R"?tr:tl;
+            const high=edge==="T"?tr:edge==="L"?bl:br;
+            p[horizontal?0:1]+=2*(.5-low)/(high-low)-1;
+            return p;
+          }
+          for (const [a,b] of segs) add(crossing(a),crossing(b));
         }
       }
       const used = new Set();

@@ -38,9 +38,8 @@ const result=await page.evaluate(()=>{
  if(squareCut.some(p=>p.x<20&&p.y<30&&Math.hypot(p.x-20,p.y-30)>2.01))
    throw Error('Clearance corner is not round');
  const pixelOutline=cut[0].points.map(p=>({x:p.x*PROC_PX_PER_MM,y:p.y*PROC_PX_PER_MM}));
- const resampled=resampleClosed(pixelOutline,.5*PROC_PX_PER_MM);
  const cleaned=smoothDetectionContour(pixelOutline,.5,.9);
- if(cleaned.some((p,i)=>dist(p,resampled[i])>.3*PROC_PX_PER_MM+1e-8))
+ if(!insideContourTube(cleaned,pixelOutline,.30001*PROC_PX_PER_MM) || !insideContourTube(pixelOutline,cleaned,.30001*PROC_PX_PER_MM))
    throw Error('Nominal smoothing exceeded its displacement budget');
  const opening=shellGeometry.opening(cut[0].points,[{x:20,y:60}],12);
  if(Math.min(...opening.map(p=>p.x))!==8)throw Error('Notch is not centered on the pocket edge');
