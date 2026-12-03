@@ -2480,60 +2480,9 @@
           curve[i]=p;
         }
       }
-      function fairWithinTube(seed,pins=confirmed) {
-        const count=seed.length-1;
-        // Relax unprotected spans of the arc-length sampled ring only
-        // while the complete two-sided tube remains certified.
-        let best=seed;
-        // Propose cubic spans through sparse arc-length knots. Locally
-        // subdivide where the raw trace exhausts the displacement budget.
-        const groups=Array.from({length:count},()=>[]);
-        for(let j=1;j<raw.length;j++){
-          const a=raw[j-1],b=raw[j],mid={x:(a.x+b.x)/2,y:(a.y+b.y)/2};
-          groups[closestPointOnContour(mid,seed).index].push([a,b]);
-        }
-        const sample=i=>seed[(i+count)%count];
-        function fit(lo,hi) {
-          const n=hi-lo;
-          if(n<3) return;
-          const a=sample(lo),b=sample(hi);
-          const tangent=i=>{
-            const p=sample(i-2),q=sample(i+2);
-            const f=n*step/(dist(p,q)||1);
-            return {x:(q.x-p.x)*f,y:(q.y-p.y)*f};
-          };
-          const u=tangent(lo),v=tangent(hi);
-          const trial=Array.from({length:n+1},(_,j)=>{
-            const t=j/n,h=t*t*(3-2*t),l=t*(1-t)**2,r=t*t*(t-1);
-            return {x:a.x+(b.x-a.x)*h+u.x*l+v.x*r,y:a.y+(b.y-a.y)*h+u.y*l+v.y*r};
-          });
-          if(insideContourTube(trial,raw,limit) && groups.slice(lo,hi).every(group=>
-            group.every(edge=>insideContourTube(edge,trial,limit)))) {
-            for(let j=1;j<n;j++) best[lo+j]=trial[j];
-          } else {
-            const mid=(lo+hi)>>1;
-            fit(lo,mid);fit(mid,hi);
-          }
-        }
-        best=seed.slice();
-        let lo=0;
-        for(let i=1;i<=count;i++) if(i-lo>=32 || pins.has(i) || i===count) {
-          fit(lo,i);lo=i;
-        }
-        if(!insideContourTube(best,raw,limit) || !insideContourTube(raw,best,limit)) {
-          const at=best; best=seed.slice();
-          for(let i=0;i<count;i+=32) {
-            const trial=best.slice();
-            for(let j=i;j<Math.min(i+32,count);j++) trial[j]=at[j];
-            trial[count]=trial[0];
-            if(insideContourTube(trial,raw,limit) && insideContourTube(raw,trial,limit)) best=trial;
-          }
-        }
-        return best;
-      }
       curve[count]=curve[0];
-      const limit=.30*PROC_PX_PER_MM;
-      if(insideContourTube(curve,raw,limit) && insideContourTube(raw,curve,limit)) return fairWithinTube(curve);
+      const limit=.275*PROC_PX_PER_MM;
+      if(insideContourTube(curve,raw,limit) && insideContourTube(raw,curve,limit)) return curve;
       // Repair only spans that leave the fidelity tube. Distribute each
       // correction over adjacent samples so it does not introduce a cusp.
       for (let pass=0;pass<6;pass++) {
@@ -2556,13 +2505,10 @@
                                  y:p.y+corrections[i].y/Math.max(1,corrections[i].weight)}));
         for(const index of confirmed) curve[index]=samples[index];
         curve[count]=curve[0];
-        if(insideContourTube(curve,raw,limit) && insideContourTube(raw,curve,limit)) return fairWithinTube(curve);
+        if(insideContourTube(curve,raw,limit) && insideContourTube(raw,curve,limit)) return curve;
       }
-      // Each edge has the same endpoint correspondence as its raw edge.
-      // Linear interpolation therefore bounds both directed edge distances.
-      const fallback=raw.map(p=>clamp(p,closestPointOnContour(p,curve),limit*.95));
-      const pins=new Set([...confirmed].map(i=>closestPointOnContour(samples[i],raw).index));
-      return fairWithinTube(fallback,pins);
+      // Endpoint correspondence bounds both directed distances along each edge.
+      return raw.map(p=>clamp(p,closestPointOnContour(p,curve),limit*.95));
     }
 
     function makeRoundPocket(nominalMm, clearance) {
@@ -2677,7 +2623,7 @@
         const part = parts[k];
         const raw = traceMask(part.mask,part.w,part.h);
         if (!raw || raw.length < 8) continue;
-        const nominalContour = smoothDetectionContour(traceMask(blurMask(part.mask,part.w,part.h),part.w,part.h,true),.25,Number(el.smoothInput.value));
+        const nominalContour = smoothDetectionContour(traceMask(blurMask(part.mask,part.w,part.h),part.w,part.h,true),.25,Number(el.smoothInput.value),raw);
         const nominal = normalizeMm(nominalContour);
         if (nominal.width < 2 || nominal.height < 2) continue;
         const {origin:captureOrigin,...norm} = makeRoundPocket(nominal.points,clearance);
@@ -3682,7 +3628,6 @@
                   };
                   const xs=positions("x",width),ys=positions("y",height);
                   for (const y of ys) for (const x of xs) {
-                    if (attempts >= 100 && index + 1 < ordered.length) return false;
                     const box = {x0:x,y0:y,x1:x+width,y1:y+height};
                     const close = neighbors.filter(p=>boxesWithinSpacing(box,p.bbox,gap));
                     const poly = shiftedPoints(option.reduced,x-option.fp.x0,y-option.fp.y0);
