@@ -37,6 +37,15 @@ const result=await page.evaluate(()=>{
    throw Error('Round clearance has incorrect axial dimensions');
  if(squareCut.some(p=>p.x<20&&p.y<30&&Math.hypot(p.x-20,p.y-30)>2.01))
    throw Error('Clearance corner is not round');
+ // The float contour bridges a deep, narrow slot between the two jaws.
+ const jawTrace=[[0,0],[5,0],[5,8],[5.8,8],[5.8,0],[12,0],[12,20],[0,20],[0,0]]
+   .map(([x,y])=>({x:x*PROC_PX_PER_MM,y:y*PROC_PX_PER_MM}));
+ const bridged=[jawTrace[0],...jawTrace.slice(5)];
+ const jaw=smoothDetectionContour(bridged,.25,1.5,jawTrace);
+ if(!insideContourTube(jaw,jawTrace,.30*PROC_PX_PER_MM) ||
+    !insideContourTube(jawTrace,jaw,.30*PROC_PX_PER_MM) ||
+    pointInPolygon({x:5.4*PROC_PX_PER_MM,y:4*PROC_PX_PER_MM},jaw))
+   throw Error('Smoothing bridged the jaw slot');
  const pixelOutline=cut[0].points.map(p=>({x:p.x*PROC_PX_PER_MM,y:p.y*PROC_PX_PER_MM}));
  const cleaned=smoothDetectionContour(pixelOutline,.5,.9);
  if(!insideContourTube(cleaned,pixelOutline,.30001*PROC_PX_PER_MM) || !insideContourTube(pixelOutline,cleaned,.30001*PROC_PX_PER_MM))

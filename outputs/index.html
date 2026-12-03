@@ -2452,63 +2452,72 @@
     }
 
     function smoothDetectionContour(points,spacingMm=.25,sigmaMm=1.5,raw=points) {
-      const step=.25*PROC_PX_PER_MM, samples=resampleClosed(points,step);
-      const clamp=(from,to,limit)=>{
-        const f=Math.min(1,limit/(dist(from,to)||1));
-        return {x:from.x+(to.x-from.x)*f,y:from.y+(to.y-from.y)*f};
+      const limit=.26*PROC_PX_PER_MM;
+      // Half a reference span must fit inside the tube even at a hairpin.
+      const anchors=resampleClosed(raw,Math.min(.25,spacingMm)*PROC_PX_PER_MM);
+      const count=anchors.length-1;
+      const lengths=raw.slice(1).map((p,i)=>dist(p,raw[i]));
+      const stride=lengths.reduce((sum,length)=>sum+length,0)/count;
+      const spans=Array.from({length:count},(_,i)=>[anchors[i]]);
+      let arc=0;
+      for(let i=1;i<raw.length-1;i++){
+        arc+=lengths[i-1];
+        spans[Math.min(count-1,Math.floor(arc/stride))].push(raw[i]);
+      }
+      spans.forEach((span,i)=>span.push(anchors[i+1]));
+      const clamp=(p,q,r)=>{
+        const t=Math.min(1,r/(dist(p,q)||1));
+        return {x:p.x+t*(q.x-p.x),y:p.y+t*(q.y-p.y)};
       };
-      let curve=gaussianSmooth(samples,sigmaMm/.25,1);
-      for (let pass=0;pass<3;pass++) {
-        curve=curve.map((p,i)=>clamp(samples[i],p,step));
-        curve=gaussianSmooth(curve,.8/.25,1);
-      }
-      const confirmed=new Set();
-      const orientation=Math.sign(signedArea2(samples));
-      const count=samples.length-1;
-      for(let i=0;i<count;i++){
-        const p=samples[i];
-        const flank=(dir)=> {
-          const a=samples[(i+dir+count)%count],b=samples[(i+2*dir+count)%count];
-          return {x:.8*a.x+.2*b.x,y:.8*a.y+.2*b.y};
-        };
-        const a=flank(-1),b=flank(1),ux=p.x-a.x,uy=p.y-a.y,vx=b.x-p.x,vy=b.y-p.y;
-        const turn=Math.atan2(orientation*(ux*vy-uy*vx),ux*vx+uy*vy);
-        const widerA=samples[(i-4+count)%count],widerB=samples[(i+4)%count];
-        const ax=p.x-widerA.x,ay=p.y-widerA.y,bx=widerB.x-p.x,by=widerB.y-p.y;
-        if(turn < -25*Math.PI/180 && orientation*Math.atan2(ax*by-ay*bx,ax*bx+ay*by)<-25*Math.PI/180) {
-          confirmed.add(i);
-          curve[i]=p;
-        }
-      }
-      curve[count]=curve[0];
-      const limit=.275*PROC_PX_PER_MM;
-      if(insideContourTube(curve,raw,limit) && insideContourTube(raw,curve,limit)) return curve;
-      // Repair only spans that leave the fidelity tube. Distribute each
-      // correction over adjacent samples so it does not introduce a cusp.
-      for (let pass=0;pass<6;pass++) {
-        const corrections=curve.map(()=>({x:0,y:0,weight:0}));
-        function correct(index,dx,dy) {
-          for(let k=-4;k<=4;k++) {
-            const slot=corrections[(index+k+count)%count], w=Math.exp(-k*k/6);
-            slot.x+=dx*w; slot.y+=dy*w; slot.weight+=w;
+      // Index both traces by pixel arc length. A missing subpixel jaw branch
+      // then affects only the corresponding samples of the pixel trace.
+      const samples=anchors.map(p=>clamp(p,closestPointOnContour(p,points),limit));
+      function project(candidate,lastPass=false) {
+        const result=candidate.map((p,i)=>clamp(anchors[i],p,limit));
+        // If all pixel vertices in a span lie in the candidate segment's
+        // capsule, convexity covers their edges too. Continuous projection
+        // covers the reverse direction between the projected endpoints;
+        // the endpoint disks cover the remaining two intervals.
+        for(let i=0;i<count;){
+          const j=(i+1)%count;
+          if(spans[i].every(p=>pointSegmentDistance(p,result[i],result[j])<=limit)){
+            i++;
+          }else{
+            result[i]=clamp(anchors[i],result[i],dist(anchors[i],result[i])*.5);
+            result[j]=clamp(anchors[j],result[j],dist(anchors[j],result[j])*.5);
+            i=j===0 ? 0 : Math.max(0,i-1);
           }
         }
-        for (const p of raw) {
-          const q=closestPointOnContour(p,curve),d=Math.sqrt(q.d2);
-          if(d>limit*.85) correct(q.index+(q.t>.5?1:0),(p.x-q.x)*(1-limit*.75/d),(p.y-q.y)*(1-limit*.75/d));
+        result[count]=result[0];
+        // A chord can replace a run of samples when it covers the entire
+        // pixel span. Keep the arc-length indexing for the next Gaussian.
+        const knots=[result[0]];
+        for(let start=0;start<count;){
+          let end=start+1;
+          for(let trial=end+1;trial<=count;trial++){
+            let fits=true;
+            for(let k=start;k<trial && fits;k++){
+              fits=spans[k].every(p=>pointSegmentDistance(p,result[start],result[trial])<=limit);
+            }
+            if(!fits)break;
+            end=trial;
+          }
+          for(let k=start+1;k<end;k++){
+            const t=(k-start)/(end-start),a=result[start],b=result[end];
+            result[k]={x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y)};
+          }
+          knots.push(result[end]);
+          start=end;
         }
-        for(let i=0;i<count;i++){
-          const p=curve[i],q=closestPointOnContour(p,raw),d=Math.sqrt(q.d2);
-          if(d>limit*.85) correct(i,(q.x-p.x)*(1-limit*.75/d),(q.y-p.y)*(1-limit*.75/d));
-        }
-        curve=curve.map((p,i)=>({x:p.x+corrections[i].x/Math.max(1,corrections[i].weight),
-                                 y:p.y+corrections[i].y/Math.max(1,corrections[i].weight)}));
-        for(const index of confirmed) curve[index]=samples[index];
-        curve[count]=curve[0];
-        if(insideContourTube(curve,raw,limit) && insideContourTube(raw,curve,limit)) return curve;
+        return lastPass ? knots : result;
       }
-      // Endpoint correspondence bounds both directed distances along each edge.
-      return raw.map(p=>clamp(p,closestPointOnContour(p,curve),limit*.95));
+      const spacing=stride/PROC_PX_PER_MM;
+      let curve=project(gaussianSmooth(samples,sigmaMm/spacing,1));
+      for(let pass=0;pass<3;pass++){
+        const bounded=curve.map((p,i)=>clamp(samples[i],p,.25*PROC_PX_PER_MM));
+        curve=project(gaussianSmooth(bounded,.8/spacing,1),pass===2);
+      }
+      return curve;
     }
 
     function makeRoundPocket(nominalMm, clearance) {
