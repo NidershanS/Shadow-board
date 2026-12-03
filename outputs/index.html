@@ -3682,6 +3682,7 @@
                   };
                   const xs=positions("x",width),ys=positions("y",height);
                   for (const y of ys) for (const x of xs) {
+                    if (attempts >= 100 && index + 1 < ordered.length) return false;
                     const box = {x0:x,y0:y,x1:x+width,y1:y+height};
                     const close = neighbors.filter(p=>boxesWithinSpacing(box,p.bbox,gap));
                     const poly = shiftedPoints(option.reduced,x-option.fp.x0,y-option.fp.y0);
