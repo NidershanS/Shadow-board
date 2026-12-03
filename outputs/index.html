@@ -2521,17 +2521,19 @@
           }
           return true;
         }
-        for(let i=0;i<n;i++){
-          const prev=(i+n-1)%n,next=(i+1)%n;
-          const a=knots[prev],p=knots[i],b=knots[next];
-          const u=dist(a,p),v=dist(p,b);
-          if(!u || !v || (a.x-p.x)*(p.x-b.x)+(a.y-p.y)*(p.y-b.y)<Math.cos(Math.PI/6)*u*v) continue;
-          const target=closestPointOnSegment(p,a,b);
-          for(const fraction of [.5,.25,.125]){
-            const q=clamp(p,target,Math.min(.04*PROC_PX_PER_MM,dist(p,target)*fraction));
-            if(dist(q,anchors[boundaries[i]])<=limit && covered(prev,a,q) && covered(i,q,b)){
-              knots[i]=q;
-              break;
+        for(let rep=0;rep<6;rep++){
+          for(let i=0;i<n;i++){
+            const prev=(i+n-1)%n,next=(i+1)%n;
+            const a=knots[prev],p=knots[i],b=knots[next];
+            const u=dist(a,p),v=dist(p,b);
+            if(!u || !v || (a.x-p.x)*(p.x-b.x)+(a.y-p.y)*(p.y-b.y)<Math.cos(Math.PI/3)*u*v) continue;
+            const target=closestPointOnSegment(p,a,b);
+            for(const fraction of [.5,.25,.125]){
+              const q=clamp(p,target,Math.min(.1*PROC_PX_PER_MM,dist(p,target)*fraction));
+              if(dist(q,anchors[boundaries[i]])<=limit && covered(prev,a,q) && covered(i,q,b)){
+                knots[i]=q;
+                break;
+              }
             }
           }
         }
