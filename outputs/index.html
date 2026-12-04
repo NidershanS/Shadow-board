@@ -2049,6 +2049,7 @@
           m = boxDilate(m, w, h, 1);
           m = fillInteriorHoles(m, w, h);
           m = boxErode(m, w, h, 1);
+          m = trimShadowFringe(m,bright,sat,w,h);
           let boundary = 0, supported = 0;
           const nearby = boxDilate(evidence,w,h,3);
           for(let y=1;y<h-1;y++) for(let x=1;x<w-1;x++) {
@@ -2066,6 +2067,81 @@
         .filter(part => part.area >= minArea && !borderHeavy(part.mask, w, h));
       parts.sort((a, b) => b.area - a.area);
       return parts.slice(0, 8);
+    }
+
+    // Follow parallel profiles from the outside of a filled component. A
+    // shadow band must resemble neutral paper and end at a stronger edge.
+    function trimShadowFringe(mask, bright, sat, w, h) {
+      const ring=resampleClosed(traceMask(mask,w,h),1);
+      ring.pop();
+      const n=ring.length;
+      if(n<24) return mask;
+      const sign=Math.sign(signedArea2(ring));
+      const moves=ring.map((p,i)=>{
+        const a=ring[(i+n-5)%n],b=ring[(i+5)%n];
+        const length=dist(a,b)||1;
+        const nx=sign*(a.y-b.y)/length,ny=sign*(b.x-a.x)/length;
+        const pixel=d=>Math.round(p.y+d*ny)*w+Math.round(p.x+d*nx);
+        const outside=bright[pixel(-2)];
+        let depth=0,score=Math.max(.07,1.5*Math.abs(bright[pixel(1)]-outside));
+        if(length>8) for(let d=1;d<=5*PROC_PX_PER_MM;d++){
+          const j=pixel(d),inner=pixel(d+3);
+          if(!mask[inner] || sat[j]>.13 || bright[j]<.54 || bright[j]>outside+.05) break;
+          const drop=bright[j]-bright[inner];
+          if(d>=3 && drop>score){depth=d+1;score=drop;}
+          if(depth && bright[j]<bright[pixel(depth-1)]-.06)break;
+        }
+        return {nx,ny,depth};
+      });
+      // Median along the boundary rejects isolated reflections and fills
+      // short breaks in an otherwise continuous strip of shadow.
+      const median=moves.map((_,i)=>Array.from({length:19},(_,k)=>moves[(i+n+k-9)%n].depth)
+        .sort((a,b)=>a-b)[9]);
+      // Interpolate brief gaps in edge evidence between supported neighbours.
+      for(let i=0;i<n;i++){
+        if(!median[i] || median[(i+1)%n]) continue;
+        let gap=1;
+        while(gap<=24 && !median[(i+gap)%n])gap++;
+        if(gap>24)continue;
+        for(let k=1;k<gap;k++)median[(i+k)%n]=median[i]+k*(median[(i+gap)%n]-median[i])/gap;
+      }
+      const canvas=document.createElement("canvas");
+      canvas.width=w;canvas.height=h;
+      const ctx=canvas.getContext("2d");
+      ctx.beginPath();
+      ring.forEach((p,i)=>{
+        let sum=0;
+        for(let k=-10;k<=10;k++)sum+=(11-Math.abs(k))*median[(i+n+k)%n];
+        const d=sum/121,m=moves[i],x=p.x+d*m.nx,y=p.y+d*m.ny;
+        if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+      });
+      ctx.closePath();ctx.fill();
+      const alpha=ctx.getImageData(0,0,w,h).data;
+      const refined=mask.map((value,i)=>value && alpha[4*i+3]>=128 ? 1 : 0);
+      // Reopen shallow exterior-connected paper channels lost to closing.
+      // Require a pair of darker flanks, excluding single-sided highlights.
+      const queue=[];
+      const channel=i=>bright[i]>.80 && bright[i]<1.06 && sat[i]<.09 &&
+        [1,w,w+1,w-1].some(axis=>{
+          const delta=axis===1||axis===w ? 7 : 5;
+          const a=i-delta*axis,b=i+delta*axis;
+          return refined[a] && refined[b] && Math.max(bright[a],bright[b])<bright[i]-.20;
+        });
+      for(let y=8;y<h-8;y++)for(let x=8;x<w-8;x++){
+        const i=y*w+x;
+        if(refined[i] && (!refined[i-1]||!refined[i+1]||!refined[i-w]||!refined[i+w]) && channel(i))
+          queue.push(i);
+      }
+      for(let level=0,start=0;level<4*PROC_PX_PER_MM && start<queue.length;level++){
+        const end=queue.length;
+        while(start<end){
+          const i=queue[start++];
+          if(!refined[i])continue;
+          refined[i]=0;
+          for(const j of [i-1,i+1,i-w,i+w])if(refined[j] && channel(j))queue.push(j);
+        }
+      }
+      return refined;
     }
 
     function fillInteriorHoles(mask, w, h) {
