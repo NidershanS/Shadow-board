@@ -2140,7 +2140,16 @@
       corrected.forEach((p,i)=>{
         const q=fit[i],m=moves[i];
         const weight=Math.min(1,Math.max(median[i],median[(i+n-7)%n],median[(i+7)%n])/4);
-        const shift=weight*Math.max(-8,Math.min(12,(q.x-p.x)*m.nx+(q.y-p.y)*m.ny));
+        const offset=Math.max(-8,Math.min(12,(q.x-p.x)*m.nx+(q.y-p.y)*m.ny));
+        // Stop inward travel at the first dark, well-supported metal edge.
+        let safe=offset;
+        for(let k=0;k<offset;k++){
+          const index=d=>Math.round(p.y+d*m.ny)*w+Math.round(p.x+d*m.nx);
+          if(bright[index(k+1)]<.54 && bright[index(k-2)]-bright[index(k+1)]>.08){
+            safe=k;break;
+          }
+        }
+        const shift=weight*safe;
         const x=p.x+shift*m.nx,y=p.y+shift*m.ny;
         if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
       });
