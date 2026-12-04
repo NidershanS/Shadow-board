@@ -2436,33 +2436,33 @@
         }
       }
       const used = new Set();
-      let best = [];
+      let best = [], bestArea = 0;
       for (const [start, nbrs] of graph) {
         for (const nxt of nbrs) {
-          const e0 = [start, nxt].sort().join("|");
-          if (used.has(e0)) continue;
           const path = [start];
           let prev = start, cur = nxt;
-          for (let guard = 0; guard < 20000; guard++) {
-            used.add([prev, cur].sort().join("|"));
+          while (true) {
+            const edge = [prev, cur].sort().join("|");
+            if (used.has(edge)) break;
+            used.add(edge);
             path.push(cur);
-            const candidates = (graph.get(cur) || []).filter(p => p !== prev);
-            if (!candidates.length) break;
-            const unused = candidates.find(p => !used.has([cur, p].sort().join("|")));
-            const next = unused || candidates[0];
+            if (cur === start) break;
+            const next = graph.get(cur)?.find(p => !used.has([cur, p].sort().join("|")));
+            if (next === undefined) break;
             prev = cur;
             cur = next;
-            if (cur === start) {
-              path.push(cur);
-              break;
-            }
           }
-          if (path.length > 8) {
+          // A tool pocket follows its closed exterior, including any open jaw slot.
+          if (path.length > 8 && path[path.length - 1] === start) {
             const pts = path.map(s => {
               const [x, y] = s.split(",").map(Number);
               return { x: x / 2, y: y / 2 };
             });
-            if (polygonArea(pts) > polygonArea(best)) best = pts;
+            const area = polygonArea(pts);
+            if (area > bestArea) {
+              best = pts;
+              bestArea = area;
+            }
           }
         }
       }
