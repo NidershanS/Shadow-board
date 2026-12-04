@@ -2108,11 +2108,40 @@
       const canvas=document.createElement("canvas");
       canvas.width=w;canvas.height=h;
       const ctx=canvas.getContext("2d");
-      ctx.beginPath();
-      ring.forEach((p,i)=>{
+      const corrected=ring.map((p,i)=>{
         let sum=0;
         for(let k=-10;k<=10;k++)sum+=(11-Math.abs(k))*median[(i+n+k)%n];
-        const d=sum/121,m=moves[i],x=p.x+d*m.nx,y=p.y+d*m.ny;
+        const d=sum/121,m=moves[i];
+        return {x:p.x+d*m.nx,y:p.y+d*m.ny};
+      });
+      // Estimate the direction from a longer arc than a staircase step.
+      // Resolve weak sections using gradients that persist along that arc.
+      const guide=gaussianSmooth(corrected.concat(corrected[0]),9,1);
+      const targets=corrected.map((p,i)=>{
+        const a=guide[(i+n-5)%n],b=guide[(i+5)%n],len=dist(a,b);
+        if(!median[i] || len<8) return p;
+        const tx=(b.x-a.x)/len,ty=(b.y-a.y)/len,nx=-sign*ty,ny=sign*tx;
+        const sample=(j,k)=>Math.round(p.y+ny*j+ty*k)*w+Math.round(p.x+nx*j+tx*k);
+        let best=.045,shift=0;
+        for(let j=-8;j<=12;j++){
+          let score=0;
+          for(const k of [-4,-2,0,2,4]){
+            const outer=sample(j-2,k),inner=sample(j+2,k);
+            if(sat[outer]<.14 && bright[outer]>.48 && mask[inner])
+              score+=Math.abs(bright[outer]-bright[inner])/5;
+          }
+          score-=.003*Math.abs(j);
+          if(score>best){best=score;shift=j;}
+        }
+        return {x:p.x+nx*shift,y:p.y+ny*shift};
+      });
+      const fit=gaussianSmooth(targets.concat(targets[0]),13,1);
+      ctx.beginPath();
+      corrected.forEach((p,i)=>{
+        const q=fit[i],m=moves[i];
+        const weight=Math.min(1,Math.max(median[i],median[(i+n-7)%n],median[(i+7)%n])/4);
+        const shift=weight*Math.max(-8,Math.min(12,(q.x-p.x)*m.nx+(q.y-p.y)*m.ny));
+        const x=p.x+shift*m.nx,y=p.y+shift*m.ny;
         if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
       });
       ctx.closePath();ctx.fill();
@@ -2121,11 +2150,11 @@
       // Reopen shallow exterior-connected paper channels lost to closing.
       // Require a pair of darker flanks, excluding single-sided highlights.
       const queue=[];
-      const channel=i=>bright[i]>.80 && bright[i]<1.06 && sat[i]<.09 &&
+      const channel=(i,continuing=false)=>bright[i]>(continuing ? .56:.80) && bright[i]<1.06 && sat[i]<.09 &&
         [1,w,w+1,w-1].some(axis=>{
           const delta=axis===1||axis===w ? 7 : 5;
           const a=i-delta*axis,b=i+delta*axis;
-          return refined[a] && refined[b] && Math.max(bright[a],bright[b])<bright[i]-.20;
+          return refined[a] && refined[b] && Math.max(bright[a],bright[b])<bright[i]-(continuing ? .13:.20);
         });
       for(let y=8;y<h-8;y++)for(let x=8;x<w-8;x++){
         const i=y*w+x;
@@ -2138,7 +2167,7 @@
           const i=queue[start++];
           if(!refined[i])continue;
           refined[i]=0;
-          for(const j of [i-1,i+1,i-w,i+w])if(refined[j] && channel(j))queue.push(j);
+          for(const j of [i-1,i+1,i-w,i+w])if(refined[j] && channel(j,true))queue.push(j);
         }
       }
       return refined;
